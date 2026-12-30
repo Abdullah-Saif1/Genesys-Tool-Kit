@@ -28,6 +28,37 @@ Paste the resulting Client ID and Client Secret into the app's Login tab, pick t
 org lives in, and connect. The secret is sent once to this local server (never to your browser's
 JS beyond that one request) and is held in server memory for the life of your session only.
 
+## Build a flow from a diagram (Architect tab)
+
+Upload a PNG, JPEG, WebP or PDF of a call flow. The AI provider set under **AI API key** reads the
+steps and arrows, queues and schedule groups are matched to this org by name, and a new **inbound
+call** flow is created.
+
+- With "Build and publish right away" ticked, a diagram with nothing unclear is published at once.
+  Otherwise the steps open for review next to the picture, with what needs fixing marked.
+- Decisions need an Architect expression, and system steps (API calls, CRM lookups) need a data
+  action, neither of which a drawing contains. Fill in the expression, or save a draft and finish it
+  in Architect.
+- An existing flow is never overwritten, and a new flow gets no calls until you assign it to a call route.
+- Extra permissions for the OAuth client: `architect:ui:view`, `architect:flow:view/add/edit/publish`,
+  `routing:queue:view`, `routing:scheduleGroup:view`.
+- Reading a large diagram can take a minute; on Vercel the function's maximum duration must allow it.
+
+Code: `diagram.js` (AI prompt and flow builder), `public/flow-graph.js` (flow model and checks, shared
+by browser and server), `public/diagram-import.js` (UI). Tests: `npm test`.
+
+## Generate a flow from a description (Architect tab)
+
+Pick a type, describe the flow, review the extracted details, deploy. Queue names must match a queue
+in this org, and an existing flow is never overwritten.
+
+- **Email auto-reply:** Genesys sets the reply's subject itself. Leave `fromAddress` empty to use
+  Genesys's default; otherwise use an address on a domain set up in the org.
+- **Callback workflow:** a workflow has no caller, so whatever starts it (a trigger or the API) must
+  pass the number in as the `Flow.callbackNumber` input.
+
+Code: `templates.js`.
+
 ## How it works
 
 - The Node/Express backend (`server.js`) performs the OAuth Client Credentials exchange and holds

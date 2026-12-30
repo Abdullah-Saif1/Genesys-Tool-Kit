@@ -57,6 +57,9 @@ app.use((req, res, next) => {
   res.status(401).send('Authentication required.');
 });
 
+// Diagram uploads carry a base64 image or PDF, so only that route gets a bigger limit. Kept just
+// under Vercel's own 4.5 MB request cap; body-parser skips bodies that are already parsed.
+app.use('/api/architect/diagram/read', express.json({ limit: '4.4mb' }));
 app.use(express.json({ limit: '2mb' }));
 
 // Vercel (and most PaaS hosts) sit behind a reverse proxy that terminates TLS, so Express needs
@@ -288,6 +291,7 @@ app.post('/api/zip', (req, res) => {
 app.use((err, req, res, next) => {
   console.error('Unhandled request error:', err);
   if (res.headersSent) return next(err);
+  if (err && err.type === 'entity.too.large') return res.status(413).json({ error: 'That upload is too large. Keep it under 3 MB.' });
   res.status(500).json({ error: 'Server error: ' + (err && err.message ? err.message : 'unknown') });
 });
 

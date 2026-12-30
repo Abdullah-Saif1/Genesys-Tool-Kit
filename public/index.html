@@ -462,6 +462,57 @@
           <section id="tab-architect" class="tab-panel hidden">
             <div class="architect-layout">
 
+              <div class="card card-pad diagram-card">
+                <div class="detail-card-head">
+                  <div class="detail-card-title">Build a flow from a diagram</div>
+                </div>
+                <div class="notice-box" style="margin-bottom:14px">Upload a picture of the call flow: a Visio or draw.io export, a scan, or a whiteboard photo. The AI reads the steps and arrows, matches queues and schedules to this org, and builds a new inbound call flow. The file is sent to the AI provider you set under <b>AI API key</b>.</div>
+
+                <div id="diagramUpload">
+                  <input type="file" id="diagramFile" accept="image/png,image/jpeg,image/webp,application/pdf" class="hidden" />
+                  <button id="diagramDrop" type="button" class="diagram-drop">
+                    <b>Choose a diagram, or drop it here</b>
+                    <span>PNG, JPEG, WebP or PDF. You can also paste a screenshot.</span>
+                  </button>
+                  <div id="diagramChosen" class="diagram-chosen hidden">
+                    <img id="diagramThumb" alt="" />
+                    <span id="diagramFileName"></span>
+                    <button id="diagramRemoveBtn" type="button" class="btn btn-subtle">Remove</button>
+                  </div>
+                  <label class="field-label" for="diagramNotes" style="display:block;margin-top:14px">Notes for the AI <span class="sub" style="font-weight:400">(optional)</span></label>
+                  <textarea id="diagramNotes" class="text-input" rows="2" placeholder="e.g. The red boxes are out of scope. &quot;CS&quot; means the Customer Service queue."></textarea>
+                  <label class="diagram-check">
+                    <input type="checkbox" id="diagramAutoBuild" class="list-row-checkbox" checked />
+                    <span>Build and publish right away if everything is clear. Otherwise, show me what to fix first.</span>
+                  </label>
+                  <button id="diagramReadBtn" type="button" class="btn btn-accent" disabled>Build from diagram</button>
+                </div>
+                <p id="diagramError" class="field-error hidden" role="alert" style="margin-top:10px"></p>
+                <div id="diagramDone" class="alert alert-info hidden" role="status" style="margin-top:14px"></div>
+
+                <div id="diagramReview" class="hidden" style="margin-top:20px">
+                  <div id="diagramStatus" class="alert" role="status"></div>
+                  <div class="diagram-review-grid">
+                    <div class="diagram-preview"><div id="diagramPreview"></div></div>
+                    <div>
+                      <div class="diagram-fields">
+                        <label><span class="field-label">Flow name</span><input type="text" id="diagramName" class="text-input" /></label>
+                        <label><span class="field-label">Language</span><select id="diagramLanguage" class="text-input"></select></label>
+                        <label><span class="field-label">Starts with</span><select id="diagramStart" class="text-input"></select></label>
+                      </div>
+                      <div id="diagramSteps"></div>
+                      <button id="diagramAddStepBtn" type="button" class="btn btn-subtle">+ Add step</button>
+                    </div>
+                  </div>
+                  <p id="diagramDeployError" class="field-error hidden" role="alert" style="margin-top:12px"></p>
+                  <div class="diagram-actions">
+                    <button id="diagramPublishBtn" type="button" class="btn btn-accent">Publish flow</button>
+                    <button id="diagramDraftBtn" type="button" class="btn btn-outline">Save as draft</button>
+                    <button id="diagramDiscardBtn" type="button" class="btn btn-outline">Discard</button>
+                  </div>
+                </div>
+              </div>
+
               <div class="card card-pad">
                 <div class="detail-card-head">
                   <div class="detail-card-title">Generate a flow</div>
@@ -1196,5 +1247,7 @@
   </div>
 
   <script src="app.js"></script>
+  <script src="flow-graph.js"></script>
+  <script src="diagram-import.js"></script>
 </body>
 </html>
