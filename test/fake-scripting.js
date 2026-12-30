@@ -1,10 +1,17 @@
 // Stand-in for the Architect Scripting SDK that records what the builder asks for. Containers hold
 // actions as plain objects, so a built flow can be inspected without a Genesys org.
 module.exports = function createFakeScripting() {
+  const value = () => ({
+    setExpression(text) { this.expression = text; },
+    setExpressionString(text) { this.string = text; },
+    setLiteralTrue() { this.literal = true; },
+    async setLiteralByQueueIdAsync(id) { this.queueId = id; },
+  });
+  const createStateFlow = async (name, description) => Object.assign(flow, { name, description, startUpObject: container() });
   const flow = { tasks: [], menus: [], variables: [], start: null, dataTypes: { string: 'STRING' } };
   const container = () => ({ actions: [] });
   const add = (target, action) => {
-    if (target.actions.some((a) => ['jumpToTask', 'jumpToMenu', 'disconnect'].includes(a.kind))) {
+    if (target.actions.some((a) => ['jumpToTask', 'jumpToMenu', 'disconnect', 'endWorkflow', 'exitBot'].includes(a.kind))) {
       throw new Error(`"${action.kind}" added after the call already left this path`);
     }
     target.actions.push(action);
@@ -20,6 +27,10 @@ module.exports = function createFakeScripting() {
     factories: {
       archFactoryFlows: {
         createFlowInboundCallAsync: async (name, description, language) => Object.assign(flow, { name, description, language }),
+        createFlowInboundEmailAsync: createStateFlow,
+        createFlowInboundShortMessageAsync: createStateFlow,
+        createFlowWorkflowAsync: createStateFlow,
+        createFlowDigitalBotAsync: createStateFlow,
       },
       archFactoryTasks: {
         addTask: (f, name, start) => { const t = { name, ...container() }; f.tasks.push(t); if (start) f.start = t; return t; },
@@ -42,6 +53,20 @@ module.exports = function createFakeScripting() {
           const a = { kind: 'queue', name, text, outputFailure: container() };
           a.setLiteralByQueueIdAsync = async (id) => { a.queueId = id; };
           return add(c, a);
+        },
+        addActionSendAutoReply: (c, name) => add(c, { kind: 'emailReply', name, from: value(), messageBody: value() }),
+        addActionSendResponse: (c, name) => add(c, { kind: 'messageReply', name, messageBody: value() }),
+        addActionCreateCallback: (c, name) => add(c, { kind: 'callback', name, callbackNumber: value(), queue: value() }),
+        addActionEndWorkflow: (c, name) => add(c, { kind: 'endWorkflow', name }),
+        addActionCommunicate: (c, name) => add(c, { kind: 'say', name, communication: value() }),
+        addActionExitBotFlow: (c, name) => add(c, { kind: 'exitBot', name }),
+        addActionDigitalMenu: (c, name) => {
+          const outputs = {};
+          return add(c, {
+            kind: 'botMenu', name, outputs, question: value(), customizeNoMatch: value(), outputMaxNoMatches: container(),
+            addChoice: (label) => { outputs[label] = container(); },
+            getOutputByName: (label) => outputs[label],
+          });
         },
         addActionTransferToNumber: (c, name, text, number) => add(c, { kind: 'number', name, text, number, outputFailure: container() }),
         addActionEvaluateScheduleGroup: (c, name) => {

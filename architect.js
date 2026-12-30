@@ -2,136 +2,7 @@ const express = require('express');
 const archiver = require('archiver');
 const { DIAGRAM_SCHEMA, DIAGRAM_SYSTEM_PROMPT, buildFlowFromGraph } = require('./diagram');
 const { normalizeFlow, validateFlow, matchByName } = require('./public/flow-graph');
-
-// ---------------------------------------------------------------------------
-// Hand-authored flow templates (curated templates + AI fills the blanks).
-// Each mirrors a tested pattern from the write-flow skill's reference examples.
-// ---------------------------------------------------------------------------
-
-function escapeExpressionString(value) {
-  return String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-}
-
-async function buildInboundCallMenuFlow(scripting, params) {
-  const { archFactoryFlows, archFactoryActions, archFactoryMenus } = scripting.factories;
-
-  const flow = await archFactoryFlows.createFlowInboundCallAsync(params.name, params.description || '');
-  const initialState = flow.startUpObject;
-
-  if (params.greeting) {
-    const play = archFactoryActions.addActionPlayAudio(initialState.outputSequence);
-    play.setTextToSpeak(params.greeting);
-  }
-
-  const menu = archFactoryMenus.addMenu(flow, `${params.name} Menu`);
-  menu.setMenuPromptByText(params.menuPrompt || 'Please choose an option.');
-
-  for (const option of params.menuOptions) {
-    const choice = menu.addMenuChoice(String(option.digit), option.label);
-    const transfer = archFactoryActions.addActionTransferToAcd(choice.outputSequence);
-    await transfer.setQueueByName(option.queueName);
-  }
-
-  const jumpToMenu = archFactoryActions.addActionJumpToMenu(initialState.outputSequence);
-  jumpToMenu.targetMenu = menu;
-
-  return await flow.publishAsync();
-}
-
-async function buildInboundEmailAutoReplyFlow(scripting, params) {
-  const { archFactoryFlows, archFactoryActions } = scripting.factories;
-
-  const flow = await archFactoryFlows.createFlowInboundEmailAsync(params.name, params.description || '');
-  const sequence = flow.startUpObject.outputSequence;
-
-  const autoReply = archFactoryActions.addActionSendAutoReply(sequence);
-  autoReply.setFromAddressByLiteralString(params.fromAddress);
-  autoReply.setSubjectByLiteralString(params.subject);
-  autoReply.setBodyByLiteralString(params.body);
-
-  const transfer = archFactoryActions.addActionTransferToAcd(sequence);
-  await transfer.setQueueByName(params.queueName);
-
-  return await flow.publishAsync();
-}
-
-async function buildInboundMessageAutoReplyFlow(scripting, params) {
-  const { archFactoryFlows, archFactoryActions } = scripting.factories;
-
-  const flow = await archFactoryFlows.createFlowInboundShortMessageAsync(params.name, params.description || '');
-  const initialState = flow.startUpObject;
-
-  const reply = archFactoryActions.addActionSendResponse(initialState);
-  reply.messageBody.setExpression(`"${escapeExpressionString(params.replyText)}"`);
-
-  const transfer = archFactoryActions.addActionTransferToAcd(initialState);
-  await transfer.setQueueByName(params.queueName);
-
-  return await flow.publishAsync();
-}
-
-async function buildCallbackWorkflowFlow(scripting, params) {
-  const { archFactoryFlows, archFactoryActions } = scripting.factories;
-
-  const flow = await archFactoryFlows.createFlowWorkflowAsync(params.name, params.description || '');
-  const sequence = flow.startUpObject.outputSequence;
-
-  const callbackVar = flow.addVariableString('callbackNumber');
-  callbackVar.setDefaultValueAsString('Not provided');
-
-  const setVar = archFactoryActions.addActionSetVariable(sequence);
-  setVar.variableName = 'Flow.callbackNumber';
-  setVar.variableValue = 'Call.Ani';
-
-  const callback = archFactoryActions.addActionCreateCallback(sequence);
-  await callback.setQueueByName(params.queueName);
-  callback.callbackNumberExpression = 'Flow.callbackNumber';
-
-  archFactoryActions.addActionEndWorkflow(sequence);
-
-  return await flow.publishAsync();
-}
-
-async function buildDigitalBotFlow(scripting, params) {
-  const { archFactoryFlows, archFactoryActions } = scripting.factories;
-
-  const flow = await archFactoryFlows.createFlowDigitalBotAsync(params.name, params.description || '');
-  // "Initial Greeting" (ArchStateBot) is auto-created as the startup object.
-  const initialState = flow.startUpObject;
-
-  const greeting = archFactoryActions.addActionCommunicate(initialState, 'Greeting');
-  greeting.communication.setExpression(`"${escapeExpressionString(params.greeting)}"`);
-
-  const menu = archFactoryActions.addActionDigitalMenu(initialState, 'Topic Menu');
-  menu.question.setExpression(`"${escapeExpressionString(params.menuPrompt)}"`);
-
-  for (const option of params.menuOptions) {
-    menu.addChoice(option.label);
-    // getOutputByName requires the `true` (dynamic-outputs) flag for choices added at runtime.
-    const output = menu.getOutputByName(option.label, true);
-    const reply = archFactoryActions.addActionCommunicate(output, `${option.label} Reply`);
-    reply.communication.setExpression(`"${escapeExpressionString(option.reply)}"`);
-    archFactoryActions.addActionExitBotFlow(output, `Exit After ${option.label}`);
-  }
-
-  // Free-text fallback: anything that doesn't match a menu choice lands here.
-  menu.customizeNoMatch.setLiteralTrue();
-  menu.outputMaxNoMatches.enabled = true;
-  const fallbackPath = menu.outputMaxNoMatches;
-  const fallback = archFactoryActions.addActionCommunicate(fallbackPath, 'Fallback');
-  fallback.communication.setExpression(`"${escapeExpressionString(params.fallbackText)}"`);
-  archFactoryActions.addActionExitBotFlow(fallbackPath, 'Exit After Fallback');
-
-  return await flow.publishAsync();
-}
-
-const FLOW_TYPES = {
-  inbound_call: { label: 'Inbound Call (IVR menu)', builder: buildInboundCallMenuFlow },
-  inbound_email: { label: 'Inbound Email (auto-reply)', builder: buildInboundEmailAutoReplyFlow },
-  inbound_message: { label: 'Inbound Message / SMS (auto-reply)', builder: buildInboundMessageAutoReplyFlow },
-  workflow: { label: 'Callback Workflow', builder: buildCallbackWorkflowFlow },
-  digital_bot: { label: 'Digital Bot (webchat/text menu + fallback)', builder: buildDigitalBotFlow },
-};
+const { FLOW_TYPES, inboundCallModel, findParamProblem } = require('./templates');
 
 // ---------------------------------------------------------------------------
 // Parameter-extraction schemas — Claude fills these in from the user's free-text prompt.
@@ -174,12 +45,11 @@ const GENERATION_SCHEMAS = {
       properties: {
         name: { type: 'string', description: 'Short, descriptive flow name' },
         description: { type: 'string', description: 'One-sentence description of the flow' },
-        fromAddress: { type: 'string', description: 'From address for the auto-reply, e.g. noreply@example.com' },
-        subject: { type: 'string', description: 'Subject line of the auto-reply email' },
+        fromAddress: { type: 'string', description: 'Address the auto-reply is sent from. Use an empty string if the description does not give one; never invent one.' },
         body: { type: 'string', description: 'Body text of the auto-reply email' },
         queueName: { type: 'string', description: 'Name of the Genesys Cloud queue to transfer the email to' },
       },
-      required: ['name', 'description', 'fromAddress', 'subject', 'body', 'queueName'],
+      required: ['name', 'description', 'fromAddress', 'body', 'queueName'],
       additionalProperties: false,
     },
   },
@@ -198,7 +68,7 @@ const GENERATION_SCHEMAS = {
     },
   },
   workflow: {
-    systemPrompt: 'You extract structured parameters for a Genesys Cloud callback workflow from a free-text description. The caller phone number is always taken automatically; do not ask for it.',
+    systemPrompt: 'You extract structured parameters for a Genesys Cloud callback workflow from a free-text description. The phone number to call is passed in when the workflow is started; do not ask for it.',
     schema: {
       type: 'object',
       properties: {
@@ -587,6 +457,52 @@ module.exports = function createArchitectRouter({ getValidToken, saveSession, RE
     const current = archSessionQueue.then(run);
     archSessionQueue = current.catch(() => {});
     return current;
+  }
+
+  async function refuseTakenName(req, type, name) {
+    const existing = await gcRequest(req, 'GET', '/api/v2/flows', { query: { type, name, pageSize: 100 } });
+    if (((existing && existing.entities) || []).some((f) => f.name.toLowerCase() === name.toLowerCase())) {
+      const err = new Error(`There is already a flow of this type named "${name}". Choose another name; existing flows are never overwritten.`);
+      err.status = 409;
+      throw err;
+    }
+  }
+
+  // Has Architect check a built flow, then publishes it or saves it as a draft. A flow with errors
+  // can only be a draft.
+  async function saveFlow(flow, publish) {
+    const validation = await flow.validateAsync();
+    const problems = validation.issues.flatMap((issue) =>
+      issue.errors.map((message) => {
+        const where = /** @type {any} */ (issue.archObject);
+        return where && where.name ? `${where.name}: ${message}` : String(message);
+      })
+    );
+    if (publish && validation.hasErrors) {
+      const err = new Error(`Architect found problems, so nothing was created. ${problems.slice(0, 5).join(' ')}`);
+      err.status = 422;
+      err.details = problems;
+      throw err;
+    }
+    if (publish) await flow.publishAsync();
+    else await flow.checkInAsync(); // saves, then releases the lock so it can be edited in Architect
+    return { id: flow.id, name: flow.name, url: flow.url, problems };
+  }
+
+  // Swaps each queueName in the reviewed parameters for the id of that queue in this org.
+  async function addQueueIds(req, params) {
+    const targets = [params, ...(params.menuOptions || [])].filter((t) => t.queueName !== undefined);
+    if (!targets.length) return;
+    const queues = await listAll(req, '/api/v2/routing/queues');
+    for (const target of targets) {
+      const queue = matchByName(target.queueName, queues);
+      if (!queue) {
+        const err = new Error(`No single queue in this org matches "${target.queueName}". Correct queueName and deploy again.`);
+        err.status = 400;
+        throw err;
+      }
+      target.queueId = queue.id;
+    }
   }
 
   // ---- Flows -----------------------------------------------------------
@@ -1027,32 +943,9 @@ module.exports = function createArchitectRouter({ getValidToken, saveSession, RE
       const blocking = validateFlow(flowModel).filter((i) => i.level === 'error' || (publish && i.level === 'publish'));
       if (blocking.length) return res.status(400).json({ error: `Fix this first: ${blocking[0].message}`, details: blocking });
 
-      const existing = await gcRequest(req, 'GET', '/api/v2/flows', {
-        query: { type: 'inboundcall', name: flowModel.name, pageSize: 100 },
-      });
-      if (((existing && existing.entities) || []).some((f) => f.name.toLowerCase() === flowModel.name.toLowerCase())) {
-        return res.status(409).json({ error: `There is already an inbound call flow named "${flowModel.name}". Choose another name; existing flows are never overwritten.` });
-      }
+      await refuseTakenName(req, 'inboundcall', flowModel.name);
 
-      const result = await runInArchSession(req, async (scripting) => {
-        const flow = await buildFlowFromGraph(scripting, flowModel);
-        const validation = await flow.validateAsync();
-        const problems = validation.issues.flatMap((issue) =>
-          issue.errors.map((message) => {
-            const where = /** @type {any} */ (issue.archObject);
-            return where && where.name ? `${where.name}: ${message}` : String(message);
-          })
-        );
-        if (publish && validation.hasErrors) {
-          const err = new Error(`Architect found problems, so nothing was created. ${problems.slice(0, 5).join(' ')}`);
-          err.status = 422;
-          err.details = problems;
-          throw err;
-        }
-        if (publish) await flow.publishAsync();
-        else await flow.checkInAsync(); // saves, then releases the lock so it can be edited in Architect
-        return { id: flow.id, name: flow.name, url: flow.url, problems };
-      });
+      const result = await runInArchSession(req, async (scripting) => saveFlow(await buildFlowFromGraph(scripting, flowModel), publish));
 
       res.json({ ok: true, published: publish, flow: result });
     } catch (err) {
@@ -1067,11 +960,20 @@ module.exports = function createArchitectRouter({ getValidToken, saveSession, RE
       const { flowType, params } = req.body || {};
       const flowTypeDef = FLOW_TYPES[flowType];
       if (!flowTypeDef) return res.status(400).json({ error: `Unknown flowType: ${flowType}` });
-      if (!params || !params.name) return res.status(400).json({ error: 'params.name is required' });
+      const problem = findParamProblem(GENERATION_SCHEMAS[flowType].schema, params);
+      if (problem) return res.status(400).json({ error: problem });
+      params.name = params.name.trim();
+      if (!params.name) return res.status(400).json({ error: 'params.name is required' });
 
-      const flowResult = await runInArchSession(req, (scripting) => flowTypeDef.builder(scripting, params));
+      await addQueueIds(req, params);
+      if (flowType === 'inbound_call') {
+        const blocking = validateFlow(inboundCallModel(params)).filter((i) => i.level !== 'warning');
+        if (blocking.length) return res.status(400).json({ error: `Fix this first: ${blocking[0].message}`, details: blocking });
+      }
+      await refuseTakenName(req, flowTypeDef.gcType, params.name);
 
-      res.json({ ok: true, flow: { id: flowResult && flowResult.id, name: flowResult && flowResult.name } });
+      const flow = await runInArchSession(req, async (scripting) => saveFlow(await flowTypeDef.builder(scripting, params), true));
+      res.json({ ok: true, flow });
     } catch (err) {
       sendError(res, err);
     }

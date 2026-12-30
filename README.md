@@ -47,6 +47,18 @@ call** flow is created.
 Code: `diagram.js` (AI prompt and flow builder), `public/flow-graph.js` (flow model and checks, shared
 by browser and server), `public/diagram-import.js` (UI). Tests: `npm test`.
 
+## Generate a flow from a description (Architect tab)
+
+Pick a type, describe the flow, review the extracted details, deploy. Queue names must match a queue
+in this org, and an existing flow is never overwritten.
+
+- **Email auto-reply:** Genesys sets the reply's subject itself. Leave `fromAddress` empty to use
+  Genesys's default; otherwise use an address on a domain set up in the org.
+- **Callback workflow:** a workflow has no caller, so whatever starts it (a trigger or the API) must
+  pass the number in as the `Flow.callbackNumber` input.
+
+Code: `templates.js`.
+
 ## How it works
 
 - The Node/Express backend (`server.js`) performs the OAuth Client Credentials exchange and holds
