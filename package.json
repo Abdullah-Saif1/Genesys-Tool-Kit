@@ -5,7 +5,8 @@
   "description": "Local admin web app for Genesys Cloud API - canned responses, wrap-up codes, queues, users, skills, and a generic API explorer.",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test test/*.test.js"
   },
   "engines": {
     "node": ">=20.0.0"

@@ -1,5 +1,7 @@
 const express = require('express');
 const archiver = require('archiver');
+const { DIAGRAM_SCHEMA, DIAGRAM_SYSTEM_PROMPT, buildFlowFromGraph } = require('./diagram');
+const { normalizeFlow, validateFlow, matchByName } = require('./public/flow-graph');
 
 // ---------------------------------------------------------------------------
 // Hand-authored flow templates (curated templates + AI fills the blanks).
@@ -357,29 +359,50 @@ function resolveProviderConfig(req) {
   return null;
 }
 
-async function extractWithAnthropic(apiKey, model, systemPrompt, schema, userPrompt) {
+// `file` (optional) is { mimeType, data } with base64 data: an image or a PDF for the model to read.
+async function extractWithAnthropic(apiKey, model, systemPrompt, schema, userPrompt, file) {
   const Anthropic = require('@anthropic-ai/sdk');
   const client = new Anthropic({ apiKey });
+  const content = file
+    ? [
+        {
+          type: file.mimeType === 'application/pdf' ? 'document' : 'image',
+          source: { type: 'base64', media_type: file.mimeType, data: file.data },
+        },
+        { type: 'text', text: userPrompt },
+      ]
+    : userPrompt;
   const response = await client.messages.create({
     model,
-    max_tokens: 2000,
+    max_tokens: file ? 16000 : 2000,
     system: systemPrompt,
     output_config: { format: { type: 'json_schema', schema } },
-    messages: [{ role: 'user', content: userPrompt }],
+    messages: [{ role: 'user', content }],
   });
+  if (response.stop_reason === 'max_tokens') throw new Error('The answer was cut off because it was too long. Try a smaller diagram or description.');
+  if (response.stop_reason === 'refusal') throw new Error('Claude declined to process this content.');
   const textBlock = response.content.find((block) => block.type === 'text');
   if (!textBlock) throw new Error('Claude did not return structured output');
   return JSON.parse(textBlock.text);
 }
 
-async function extractWithOpenAI(apiKey, model, systemPrompt, schema, userPrompt) {
+async function extractWithOpenAI(apiKey, model, systemPrompt, schema, userPrompt, file) {
   const OpenAI = require('openai');
   const client = new OpenAI({ apiKey });
+  const dataUrl = file && `data:${file.mimeType};base64,${file.data}`;
+  const content = file
+    ? [
+        file.mimeType === 'application/pdf'
+          ? { type: 'input_file', filename: 'diagram.pdf', file_data: dataUrl }
+          : { type: 'input_image', image_url: dataUrl, detail: 'high' },
+        { type: 'input_text', text: userPrompt },
+      ]
+    : userPrompt;
   const response = await client.responses.parse({
     model,
     input: [
       { role: 'system', content: systemPrompt },
-      { role: 'user', content: userPrompt },
+      { role: 'user', content },
     ],
     text: { format: { type: 'json_schema', name: 'flow_params', schema, strict: true } },
   });
@@ -387,14 +410,16 @@ async function extractWithOpenAI(apiKey, model, systemPrompt, schema, userPrompt
   return response.output_parsed;
 }
 
-async function extractWithGemini(apiKey, model, systemPrompt, schema, userPrompt) {
+async function extractWithGemini(apiKey, model, systemPrompt, schema, userPrompt, file) {
   // @google/genai is ESM-only — require() can't load it from this CommonJS codebase, so it
   // must be brought in via dynamic import() instead.
   const { GoogleGenAI } = await import('@google/genai');
   const client = new GoogleGenAI({ apiKey });
   const response = await client.models.generateContent({
     model,
-    contents: userPrompt,
+    contents: file
+      ? [{ role: 'user', parts: [{ inlineData: { mimeType: file.mimeType, data: file.data } }, { text: userPrompt }] }]
+      : userPrompt,
     config: {
       systemInstruction: systemPrompt,
       responseMimeType: 'application/json',
@@ -405,10 +430,10 @@ async function extractWithGemini(apiKey, model, systemPrompt, schema, userPrompt
   return JSON.parse(response.text);
 }
 
-async function extractParams({ provider, apiKey, model, systemPrompt, schema, userPrompt }) {
-  if (provider === 'anthropic') return extractWithAnthropic(apiKey, model, systemPrompt, schema, userPrompt);
-  if (provider === 'openai') return extractWithOpenAI(apiKey, model, systemPrompt, schema, userPrompt);
-  if (provider === 'gemini') return extractWithGemini(apiKey, model, systemPrompt, schema, userPrompt);
+async function extractParams({ provider, apiKey, model, systemPrompt, schema, userPrompt, file }) {
+  if (provider === 'anthropic') return extractWithAnthropic(apiKey, model, systemPrompt, schema, userPrompt, file);
+  if (provider === 'openai') return extractWithOpenAI(apiKey, model, systemPrompt, schema, userPrompt, file);
+  if (provider === 'gemini') return extractWithGemini(apiKey, model, systemPrompt, schema, userPrompt, file);
   throw new Error(`Unsupported provider: ${provider}`);
 }
 
@@ -473,6 +498,95 @@ module.exports = function createArchitectRouter({ getValidToken, saveSession, RE
       throw err;
     }
     return data;
+  }
+
+  async function listAll(req, apiPath) {
+    const all = [];
+    for (let pageNumber = 1; pageNumber <= 20; pageNumber += 1) {
+      const data = await gcRequest(req, 'GET', apiPath, { query: { pageSize: 100, pageNumber, sortBy: 'name' } });
+      all.push(...((data && data.entities) || []).map(({ id, name }) => ({ id, name })));
+      if (!data || !data.pageCount || pageNumber >= data.pageCount) break;
+    }
+    return all;
+  }
+
+  // Runs `work` in an Architect Scripting session for this request's org.
+  //
+  // The SDK holds one global session per process, so runs are queued: two overlapping ones would
+  // share a session, and one user's flow could end up in the other user's org.
+  let archSessionQueue = Promise.resolve();
+
+  async function runInArchSession(req, work) {
+    let sdkModule;
+    try {
+      // Lazy-required: the Architect Scripting SDK needs Node >= 20 to even load. Isolating
+      // the require() here means the rest of the app keeps working if this fails to load.
+      sdkModule = require('purecloud-flow-scripting-api-sdk-javascript');
+    } catch (loadErr) {
+      const err = new Error(
+        'The Architect Scripting SDK could not be loaded in this runtime (it requires Node.js 20+). ' +
+          'Flow deployment only works where the app is running on Node 20, e.g. the deployed Vercel instance.'
+      );
+      err.status = 501;
+      throw err;
+    }
+
+    const run = async () => {
+      const auth = await getValidToken(req);
+      // The SDK's orgLocation is a fixed enum (ArchEnums.LOCATIONS), not a URL — it's our
+      // region id with dashes swapped for underscores and a "prod_" prefix, e.g.
+      // "eu-central-1" -> "prod_eu_central_1". Every region in regions.js maps this way.
+      const orgLocation = `prod_${auth.region.replace(/-/g, '_')}`;
+
+      // The module you require() *is* the "scripting" object (ArchitectScripting) — there is no
+      // separate ArchSession export to reach for. The session controller lives at
+      // scripting.environment.archSession, and startWithAuthToken is an instance method on it.
+      const { archSession } = sdkModule.environment;
+
+      // The SDK is designed to run as a one-shot CLI script and defaults endTerminatesProcess to
+      // true, meaning it calls process.exit() once the session ends — which would kill this whole
+      // server process after every flow deploy. Must disable that before starting the session.
+      archSession.endTerminatesProcess = false;
+
+      // Failures inside the callback are captured here rather than let escape, since it's not
+      // documented whether a rejected callback promise propagates through the SDK's own
+      // session-end handling. Returning the promise makes the session wait for our work to finish
+      // before it auto-ends via endMode ('end' by default).
+      let started = false;
+      let result;
+      let workError;
+      await archSession.startWithAuthToken(
+        orgLocation,
+        async () => {
+          started = true;
+          try {
+            result = await work(sdkModule);
+          } catch (err) {
+            workError = err instanceof Error ? err : new Error(String((err && err.message) || err || 'Architect rejected the flow.'));
+          }
+        },
+        auth.accessToken,
+        undefined,
+        true
+      );
+
+      // When the session itself can't start (e.g. a missing permission) the SDK logs the reason and
+      // resolves normally without ever running the callback, which must not look like success.
+      if (!started) {
+        const err = new Error(
+          'Could not start an Architect session, so nothing was built. Check that the OAuth client has ' +
+            'the architect:ui:view, architect:flow:add, architect:flow:edit and architect:flow:publish permissions.'
+        );
+        err.status = 502;
+        throw err;
+      }
+      if (workError) throw workError;
+      return result;
+    };
+
+    const current = archSessionQueue.then(run);
+    archSessionQueue = current.catch(() => {});
+    return current;
   }
 
   // ---- Flows -----------------------------------------------------------
@@ -853,6 +967,99 @@ module.exports = function createArchitectRouter({ getValidToken, saveSession, RE
     }
   });
 
+  // ---- Diagram import: read a picture of a call flow, then build the reviewed result ----
+
+  const DIAGRAM_FILE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'application/pdf'];
+
+  router.post('/diagram/read', requireGenesysAuth, async (req, res) => {
+    try {
+      const { file, notes } = req.body || {};
+      if (!file || typeof file.data !== 'string' || !file.data || !DIAGRAM_FILE_TYPES.includes(file.mimeType)) {
+        return res.status(400).json({ error: 'Upload the diagram as a PNG, JPEG, WebP or PDF file.' });
+      }
+      const resolved = resolveProviderConfig(req);
+      if (!resolved) {
+        return res.status(400).json({ error: 'No AI API key configured. Add one under "AI API key" on this page first.' });
+      }
+
+      // A missing permission here only costs the automatic matching, so it isn't fatal.
+      const lookupErrors = [];
+      const lookup = (label, apiPath) => listAll(req, apiPath).catch((err) => {
+        lookupErrors.push(`Could not load this org's ${label}: ${err.message}`);
+        return [];
+      });
+      const [reading, queues, scheduleGroups] = await Promise.all([
+        extractParams({
+          ...resolved,
+          systemPrompt: DIAGRAM_SYSTEM_PROMPT,
+          schema: DIAGRAM_SCHEMA,
+          userPrompt:
+            'Transcribe this call flow diagram.' +
+            (typeof notes === 'string' && notes.trim() ? `\n\nNotes from the person who uploaded it:\n${notes.trim().slice(0, 4000)}` : ''),
+          file: { mimeType: file.mimeType, data: file.data },
+        }),
+        lookup('queues', '/api/v2/routing/queues'),
+        lookup('schedule groups', '/api/v2/routing/schedulegroups'),
+      ]);
+
+      const flow = normalizeFlow(reading);
+      if (!reading.isFlowDiagram || !flow.steps.length) {
+        return res.status(422).json({ error: 'No call flow was found in that file. Try a sharper picture, or one that shows the whole diagram.' });
+      }
+      flow.steps.forEach((step) => {
+        const queue = step.type === 'transfer_queue' && matchByName(step.queueName || step.label, queues);
+        if (queue) step.queueId = queue.id;
+        const group = step.type === 'schedule' && matchByName(step.scheduleGroupName || step.label, scheduleGroups);
+        if (group) step.scheduleGroupId = group.id;
+      });
+
+      const uncertain = Array.isArray(reading.uncertain) ? reading.uncertain.map(String).filter(Boolean) : [];
+      res.json({ flow, queues, scheduleGroups, uncertain: [...uncertain, ...lookupErrors] });
+    } catch (err) {
+      sendError(res, err);
+    }
+  });
+
+  router.post('/diagram/deploy', requireGenesysAuth, async (req, res) => {
+    try {
+      const publish = (req.body || {}).mode !== 'draft';
+      const flowModel = normalizeFlow((req.body || {}).flow);
+      const blocking = validateFlow(flowModel).filter((i) => i.level === 'error' || (publish && i.level === 'publish'));
+      if (blocking.length) return res.status(400).json({ error: `Fix this first: ${blocking[0].message}`, details: blocking });
+
+      const existing = await gcRequest(req, 'GET', '/api/v2/flows', {
+        query: { type: 'inboundcall', name: flowModel.name, pageSize: 100 },
+      });
+      if (((existing && existing.entities) || []).some((f) => f.name.toLowerCase() === flowModel.name.toLowerCase())) {
+        return res.status(409).json({ error: `There is already an inbound call flow named "${flowModel.name}". Choose another name; existing flows are never overwritten.` });
+      }
+
+      const result = await runInArchSession(req, async (scripting) => {
+        const flow = await buildFlowFromGraph(scripting, flowModel);
+        const validation = await flow.validateAsync();
+        const problems = validation.issues.flatMap((issue) =>
+          issue.errors.map((message) => {
+            const where = /** @type {any} */ (issue.archObject);
+            return where && where.name ? `${where.name}: ${message}` : String(message);
+          })
+        );
+        if (publish && validation.hasErrors) {
+          const err = new Error(`Architect found problems, so nothing was created. ${problems.slice(0, 5).join(' ')}`);
+          err.status = 422;
+          err.details = problems;
+          throw err;
+        }
+        if (publish) await flow.publishAsync();
+        else await flow.checkInAsync(); // saves, then releases the lock so it can be edited in Architect
+        return { id: flow.id, name: flow.name, url: flow.url, problems };
+      });
+
+      res.json({ ok: true, published: publish, flow: result });
+    } catch (err) {
+      sendError(res, err);
+    }
+  });
+
   // ---- Deploy: build the reviewed params into a real, published flow ----
 
   router.post('/deploy', requireGenesysAuth, async (req, res) => {
@@ -862,58 +1069,7 @@ module.exports = function createArchitectRouter({ getValidToken, saveSession, RE
       if (!flowTypeDef) return res.status(400).json({ error: `Unknown flowType: ${flowType}` });
       if (!params || !params.name) return res.status(400).json({ error: 'params.name is required' });
 
-      let sdkModule;
-      try {
-        // Lazy-required: the Architect Scripting SDK needs Node >= 20 to even load. Isolating
-        // the require() here means the rest of the app keeps working if this fails to load.
-        sdkModule = require('purecloud-flow-scripting-api-sdk-javascript');
-      } catch (loadErr) {
-        return res.status(501).json({
-          error:
-            'The Architect Scripting SDK could not be loaded in this runtime (it requires Node.js 20+). ' +
-            'Flow generation only works where the app is running on Node 20, e.g. the deployed Vercel instance.',
-        });
-      }
-
-      const auth = await getValidToken(req);
-      // The SDK's orgLocation is a fixed enum (ArchEnums.LOCATIONS), not a URL — it's our
-      // region id with dashes swapped for underscores and a "prod_" prefix, e.g.
-      // "eu-central-1" -> "prod_eu_central_1". Every region in regions.js maps this way.
-      const orgLocation = `prod_${auth.region.replace(/-/g, '_')}`;
-
-      // The module you require() *is* the "scripting" object (ArchitectScripting) — there is no
-      // separate ArchSession export to reach for. The session controller lives at
-      // scripting.environment.archSession, and startWithAuthToken is an instance method on it.
-      const archSession = sdkModule.environment.archSession;
-
-      // The SDK is designed to run as a one-shot CLI script and defaults endTerminatesProcess to
-      // true, meaning it calls process.exit() once the session ends — which would kill this whole
-      // server process after every flow deploy. Must disable that before starting the session.
-      archSession.endTerminatesProcess = false;
-
-      let flowResult;
-      let buildError;
-
-      // callbackFunctionStart takes no error parameter — failures surface as a thrown/rejected
-      // value, which we capture here rather than let escape, since it's not documented whether a
-      // rejected callback promise reliably propagates through the SDK's own session-end handling.
-      // Returning the promise (async function) makes the session wait for our work to finish
-      // before it auto-ends via endMode ('end' by default).
-      await archSession.startWithAuthToken(
-        orgLocation,
-        async () => {
-          try {
-            flowResult = await flowTypeDef.builder(sdkModule, params);
-          } catch (err) {
-            buildError = err;
-          }
-        },
-        auth.accessToken,
-        undefined,
-        true,
-      );
-
-      if (buildError) throw buildError;
+      const flowResult = await runInArchSession(req, (scripting) => flowTypeDef.builder(scripting, params));
 
       res.json({ ok: true, flow: { id: flowResult && flowResult.id, name: flowResult && flowResult.name } });
     } catch (err) {
